@@ -1,0 +1,264 @@
+// ==UserScript==
+// @name         IMPRESSION V2
+// @namespace    chu-tlse
+// @version      5.9
+// @description  Sélection spécialité; auto "Rechercher"; impression robuste (autoprint). Pas de retour auto après impression.
+// @match        *://*.chu-toulouse.fr/Apps/WebObjects/MOArchives.woa/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  /* ===== CONFIG ===== */
+  const DEFAULT_SPECIALTIES = [
+    "CARCCV","DERMAT","DIGEST","GASTRO","GERONT","GYNOBS","HEMATO",
+    "MEDDIG","MEDHTA","MEDINT","MENOP","NEPHRO","NEUROS","ORL",
+    "PEDIAT","PNEUTH","RHUMAT","TRAUMA","UHSI","URGENC","URO"
+  ];
+
+  const ALIASES = {
+    "CARCV":"CARCCV","CARCVV":"CARCCV","CAR-CCV":"CARCCV",
+    "PNEUMO":"PNEUTH","PNEUMOLOGIE":"PNEUTH",
+    "DERMATO":"DERMAT","DERMATOLOGIE":"DERMAT",
+    "NEURO":"NEUROS","NEUROLOGIE":"NEUROS","NEURO-CHIR":"NEUROS","NEUROCHIR":"NEUROS","NEUROCHIRURGIE":"NEUROS",
+    "RHUMATOLOGIE":"RHUMAT","RHU":"RHUMAT",
+    "TRAUMATO":"TRAUMA","TRAUMATOLOGIE":"TRAUMA",
+    "GYNECO":"GYNOBS","GYNECOLOGIE":"GYNOBS","GYNÉCO":"GYNOBS",
+    "MENOPAUSE":"MENOP",
+    "URGENCES":"URGENC",
+    "NEPHROLOGIE":"NEPHRO",
+    "GASTRO-ENTEROLOGIE":"GASTRO","GASTROENTEROLOGIE":"GASTRO",
+    "MEDECINE INTERNE":"MEDINT","MÉDECINE INTERNE":"MEDINT","MED-INT":"MEDINT",
+    "MEDECINE DIGESTIVE":"MEDDIG","MÉDECINE DIGESTIVE":"MEDDIG",
+    "HEMATOLOGIE":"HEMATO","HÉMATOLOGIE":"HEMATO",
+    "GERIATRIE":"GERONT","GÉRIATRIE":"GERONT",
+    "OTO-RHINO-LARYNGOLOGIE":"ORL"
+  };
+
+  const RESULTS_TIMEOUT_MS = 15000;
+  const POLL_EVERY_MS      = 200;
+
+  const KEYS = { spec:"chu_spec_choice", lastNav:"chu_last_nav_ts" };
+
+  const DEBUG=false;
+  const log=(...a)=>DEBUG&&console.log("[CHU-AUTO]",...a);
+  const sleep = (ms)=>new Promise(r=>setTimeout(r,ms));
+  const norm  = (s)=>(s||"").replace(/\s+/g," ").trim().toLowerCase();
+  const esc   = (s)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+
+  /* ===== PAGE TYPE ===== */
+  const url = new URL(location.href);
+  const isAutoPrintPage = url.searchParams.has("autoprint");
+  const pageText = (document.body.innerText||"");
+  const isSearchPage = /IEP\s*\(IST\)/i.test(pageText) || /Rechercher/i.test(pageText);
+
+  /* ===== AUTOPRINT PAGE ===== */
+  if (isAutoPrintPage) {
+    // Marqueur optionnel
+    document.title = "[AUTO_PRINT_READY]";
+
+    // 👉 Plus AUCUN retour auto / afterprint / timeout.
+    // On se contente d’ouvrir le panneau d’impression et on te laisse valider.
+    setTimeout(()=>{ try { window.print(); } catch(e){} }, 180);
+
+    return;
+  }
+
+  /* ===== STORAGE ===== */
+  function getSavedSpec(){
+    let v=(localStorage.getItem(KEYS.spec)||"").toUpperCase().trim();
+    if (ALIASES[v]) { v=ALIASES[v]; localStorage.setItem(KEYS.spec, v); }
+    return v;
+  }
+  function saveSpec(v){
+    const up=(v||"").toUpperCase().trim();
+    localStorage.setItem(KEYS.spec, ALIASES[up]||up);
+  }
+  function markNavigationNow(){ sessionStorage.setItem(KEYS.lastNav, String(Date.now())); }
+  function shouldResumeAfterNav(ms=6000){
+    const ts=Number(sessionStorage.getItem(KEYS.lastNav)||0);
+    return ts && (Date.now()-ts<ms);
+  }
+
+  /* ===== UI (page recherche) ===== */
+  if (isSearchPage) injectSearchUI();
+
+  function injectSearchUI(){
+    if (document.getElementById("chu-spec-ui")) return;
+
+    const formBox = document.querySelector("table form") || document.querySelector("table") || document.body;
+
+    const wrap = document.createElement("div");
+    wrap.id = "chu-spec-ui";
+    wrap.style.cssText = `
+      margin:8px 0;padding:8px 10px;background:#eef6ff;border:1px solid #9bc4ff;border-radius:8px;
+      display:inline-flex;gap:8px;align-items:center;font:13px system-ui,sans-serif;
+    `;
+    const lbl=document.createElement("label"); lbl.textContent="Spécialité d’impression :";
+
+    const sel=document.createElement("select");
+    sel.style.cssText="min-width:220px;padding:4px;border-radius:6px;";
+    sel.append(new Option("— saisir… —",""));
+    DEFAULT_SPECIALTIES.forEach(sp=>sel.append(new Option(sp,sp)));
+
+    const saved=getSavedSpec();
+    if (saved && ![...sel.options].some(o=>o.value===saved)) sel.append(new Option(saved+" (mémo)", saved));
+    sel.value=saved||"";
+
+    const manual=document.createElement("input");
+    manual.type="text"; manual.placeholder="ex: PNEUTH";
+    manual.style.cssText="display:none;padding:4px;border-radius:6px;width:140px;";
+
+    const btn=document.createElement("button");
+    btn.textContent="Tester impression";
+    btn.style.cssText="padding:4px 8px;border-radius:6px;border:1px solid #2aa2ff;background:#1283ff;color:#fff;cursor:pointer;";
+
+    wrap.append(lbl, sel, manual, btn);
+    formBox.parentNode.insertBefore(wrap, formBox.nextSibling);
+
+    sel.addEventListener("change", ()=>{
+      if (sel.value===""){ manual.style.display="inline-block"; manual.focus(); }
+      else { manual.style.display="none"; saveSpec(sel.value); }
+    });
+    manual.addEventListener("change", ()=>{
+      const raw=(manual.value||"").toUpperCase().trim(); if(!raw) return;
+      const canon = ALIASES[raw] || raw;
+      saveSpec(canon);
+      if (![...sel.options].some(o=>o.value===canon)){
+        sel.append(new Option(canon+" (manuel)", canon));
+      }
+      sel.value=canon; manual.style.display="none";
+    });
+    btn.addEventListener("click", ()=> startResultsWatcher(true, true));
+
+    hookIEPFieldForAutoSearch();
+  }
+
+  /* ===== Auto-recherche sur saisie IEP ===== */
+  function hookIEPFieldForAutoSearch(){
+    const inputs=[...document.querySelectorAll('input,textarea')];
+    const iep = inputs.find(el =>
+      /iep|ist/i.test(el.name||"") || /iep|ist/i.test(el.id||"") || /IEP|IST/i.test(el.placeholder||"")
+    );
+    if (!iep) return;
+
+    let t=null, last=iep.value;
+    const trigger=async()=>{
+      if (!iep.value || iep.value.trim()==="") return;
+      await clickSearch(); markNavigationNow();
+    };
+    const debounced=()=>{ clearTimeout(t); t=setTimeout(()=>{ if(iep.value && iep.value!==last){ last=iep.value; trigger().catch(console.error); } }, 200); };
+    iep.addEventListener("input",debounced);
+    iep.addEventListener("change",debounced);
+    iep.addEventListener("paste",debounced);
+    iep.addEventListener("keydown",e=>{ if(e.key==="Enter") trigger().catch(console.error); });
+    iep.addEventListener("blur",debounced);
+  }
+
+  /* ===== Rechercher ===== */
+  function findSearchButton(){
+    for (const el of document.querySelectorAll("input,button,a")){
+      const t=(el.value||el.textContent||el.title||"").trim().toLowerCase();
+      if (t==="rechercher" || t.includes("rechercher")) return el;
+    }
+    const img=[...document.querySelectorAll("img[alt],img[title]")].find(i=>/(rechercher|search)/i.test(i.alt||i.title||""));
+    if (img) return img.closest("a,button,input")||img;
+    const form=document.querySelector("form");
+    if (form){
+      const sub=form.querySelector("input[type=submit],button[type=submit]");
+      if (sub) return sub;
+    }
+    return null;
+  }
+  async function clickSearch(){
+    const btn=findSearchButton();
+    if (btn){
+      btn.scrollIntoView({behavior:"smooth",block:"center"});
+      await sleep(80);
+      btn.dispatchEvent(new MouseEvent("click",{bubbles:true}));
+      return true;
+    }
+    const form=document.querySelector("form");
+    if (form){
+      if (form.requestSubmit) form.requestSubmit(); else form.submit();
+      return true;
+    }
+    return false;
+  }
+
+  /* ===== LISTE : détection + impression (correspondance EXACTE du code) ===== */
+  function pickBestRowForSpecAnywhere(spec){
+    const rows=[...document.querySelectorAll("tr")];
+    let best=null;
+    const patWord = new RegExp(`\\b${esc(spec)}\\b`);
+    const patSlash= new RegExp(`/\\s*${esc(spec)}\\s*/\\s*(\\d+)`,"g");
+    for (const tr of rows){
+      const upper=(tr.innerText||"").toUpperCase();
+      if (!patWord.test(upper)) continue;
+      let m, max=0; while((m=patSlash.exec(upper))){ const n=parseInt(m[1],10); if(Number.isFinite(n)&&n>max) max=n; }
+      if (!best || max>(best.num||0)) best={tr, num:max};
+    }
+    return best;
+  }
+  function looksLikePrinter(el){
+    const t=(el.title||el.alt||el.textContent||"").toLowerCase();
+    const src=(el.src||"").toLowerCase();
+    const cls=(el.className||"").toLowerCase();
+    return t.includes("imprim")||t.includes("étiquette")||t.includes("etiquette")||
+           src.includes("imprim")||src.includes("printer")||src.includes("etiquette")||
+           cls.includes("imprim")||cls.includes("printer");
+  }
+  function findPrinterInRow(tr){
+    for (const el of tr.querySelectorAll("a,button,img,input")){
+      if (looksLikePrinter(el)) return el.closest("a,button,input")||el;
+    }
+    return null;
+  }
+
+  async function runOnFoundRow(best, spec, manual){
+    const printBtn=findPrinterInRow(best.tr);
+    if (!printBtn){ if (manual) alert("Icône d'impression introuvable."); return; }
+    best.tr.scrollIntoView({behavior:"smooth",block:"center"});
+    await sleep(120);
+    openPrintRobust(printBtn);
+    log(`Impression lancée (spé=${spec}, XX max=${best.num||"?"})`);
+  }
+
+  function openPrintRobust(printBtn){
+    let href=null;
+    const a=printBtn.closest("a"); if (a&&a.href) href=a.href;
+    if (!href){
+      const oc=printBtn.getAttribute&&(printBtn.getAttribute("onclick")||"");
+      const m=oc&&oc.match(/['"]([^'"]+\.(?:pdf|woa\/[^'"]+)|\/[^'"]+)['"]/i);
+      if (m&&m[1]){ href=m[1]; if (href.startsWith("/")) href=location.origin+href; }
+    }
+    if (!href){ printBtn.click(); return; }
+    const u=new URL(href, location.href);
+    if (!u.searchParams.has("autoprint")) u.searchParams.set("autoprint","1");
+    location.assign(u.toString());
+  }
+
+  async function startResultsWatcher(manual=false, ignoreNav=false){
+    const spec=getSavedSpec();
+    if (!spec){ if (manual) alert("Choisissez une spécialité dans le menu."); return; }
+    if (!ignoreNav && !shouldResumeAfterNav()) { /* rien de spécial */ }
+    const t0=Date.now();
+    while (Date.now()-t0<RESULTS_TIMEOUT_MS){
+      const best=pickBestRowForSpecAnywhere(spec);
+      if (best){ await runOnFoundRow(best, spec, manual); return; }
+      await sleep(POLL_EVERY_MS);
+    }
+    if (manual) alert("Aucun résultat détecté pour " + spec + ".");
+  }
+
+  /* ===== Bootstrap ===== */
+  (async () => {
+    await sleep(60);
+    startResultsWatcher(false, /*ignoreNav*/ true).catch(console.error);
+    const mo=new MutationObserver(()=> startResultsWatcher(false,true).catch(()=>{}));
+    mo.observe(document.documentElement,{childList:true,subtree:true});
+  })();
+
+})();
